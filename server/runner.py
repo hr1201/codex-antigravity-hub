@@ -372,6 +372,7 @@ class RunManager:
         self._lock = threading.Lock()
         self._runs: dict[str, dict[str, Any]] = {}
         self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._cancelling: set[str] = set()
         self._logs: dict[str, list[str]] = {}
         self._subscribers: dict[str, list[queue.Queue[tuple[str, dict[str, Any]]]]] = {}
         self._load_persisted_runs()
@@ -623,7 +624,8 @@ class RunManager:
         proc: subprocess.Popen[str] | None = None
         try:
             with self._lock:
-                if self._runs[run_id]["status"] == "cancelled":
+                if self._runs[run_id]["status"] == "cancelled" or run_id in self._cancelling:
+                    self._runs[run_id]["status"] = "cancelled"
                     return
             proc = subprocess.Popen(
                 argv,
@@ -638,8 +640,9 @@ class RunManager:
             )
             cancelled_during_spawn = False
             with self._lock:
-                if self._runs[run_id]["status"] == "cancelled":
+                if self._runs[run_id]["status"] == "cancelled" or run_id in self._cancelling:
                     cancelled_during_spawn = True
+                    self._runs[run_id]["status"] = "cancelled"
                 else:
                     self._procs[run_id] = proc
             if cancelled_during_spawn:
@@ -685,8 +688,10 @@ class RunManager:
             with self._lock:
                 run = self._runs[run_id]
                 self._procs.pop(run_id, None)
-                was_cancelled = run["status"] == "cancelled"
-                if not was_cancelled:
+                was_cancelled = (run["status"] == "cancelled") or (run_id in self._cancelling)
+                if was_cancelled:
+                    run["status"] = "cancelled"
+                else:
                     run["exit_code"] = exit_code
                     run["status"] = "completed" if exit_code == 0 else "failed"
                     parsed = parse_gate_report(report_md, run["mode"])
@@ -721,6 +726,7 @@ class RunManager:
             run = self._runs.get(run_id)
             if run is None:
                 return None
+            self._cancelling.add(run_id)
             proc = self._procs.get(run_id)
         if proc is not None and proc.poll() is None:
             try:
@@ -735,9 +741,10 @@ class RunManager:
         with self._lock:
             run = self._runs[run_id]
             self._procs.pop(run_id, None)
-            if run["status"] == "running":
+            self._cancelling.discard(run_id)
+            if run["status"] in ("running", "cancelled"):
                 run["status"] = "cancelled"
-                run["finished_at"] = utc_now_iso()
+                run["finished_at"] = run.get("finished_at") or utc_now_iso()
                 self._save_meta(run)
             snap = dict(run)
         self._publish(run_id, "status", {"run": snap})
