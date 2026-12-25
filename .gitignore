@@ -1,0 +1,30 @@
+# Local runs & private scratch
+.hub-runs/
+docs/superpowers/
+.env
+.env.*
+secrets.json
+*.pem
+*.key
+*.log
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Frontend
+node_modules/
+web/dist/
+web/coverage/
+*.tsbuildinfo
+
+# OS & Editors
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
