@@ -23,6 +23,9 @@ export interface SecretScanResult {
   scanned_files: number;
   hit_count: number;
   truncated: boolean;
+  complete?: boolean;
+  unreadable_count?: number;
+  unreadable_paths?: string[];
   hits: Array<{ rule: string; file: string; line: number }>;
 }
 
@@ -187,9 +190,11 @@ export function subscribeRunEvents(
     onLog: (line: string) => void;
     onStatus: (run: HubRunRecord) => void;
     onDone: (run: HubRunRecord) => void;
+    onError?: () => void;
   },
 ): () => void {
   const es = new EventSource(`./api/runs/${encodeURIComponent(runId)}/events`);
+  let doneSeen = false;
   es.addEventListener("log", (ev) => {
     try {
       const parsed = JSON.parse((ev as MessageEvent).data) as { line?: string };
@@ -207,6 +212,7 @@ export function subscribeRunEvents(
     }
   });
   es.addEventListener("done", (ev) => {
+    doneSeen = true;
     try {
       const parsed = JSON.parse((ev as MessageEvent).data) as { run?: HubRunRecord };
       if (parsed.run) handlers.onDone(parsed.run);
@@ -216,6 +222,12 @@ export function subscribeRunEvents(
   });
   es.onerror = () => {
     es.close();
+    if (!doneSeen) {
+      handlers.onError?.();
+    }
   };
-  return () => es.close();
+  return () => {
+    doneSeen = true;
+    es.close();
+  };
 }

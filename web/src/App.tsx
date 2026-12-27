@@ -6,12 +6,13 @@ import { ModelRedlinesModal } from "./components/ModelRedlinesModal";
 import { PromptStudio } from "./components/PromptStudio";
 import { CaseReplayView } from "./components/CaseReplayView";
 import { LocalConsoleView } from "./components/LocalConsoleView";
-import { WORKFLOW_NODES, type Locale } from "./data/workflowData";
+import { ALL_WORKFLOW_NODES, type AtlasViewId, type Locale } from "./data/workflowData";
 import { probeLocalHealth, type LocalHealth } from "./utils/apiClient";
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>("zh-CN");
   const [activeTab, setActiveTab] = useState<ActiveTab>("atlas");
+  const [atlasView, setAtlasView] = useState<AtlasViewId>("hub");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>("N09");
   const [redlinesOpen, setRedlinesOpen] = useState(false);
   const [health, setHealth] = useState<LocalHealth>({ connected: false });
@@ -26,7 +27,7 @@ export default function App() {
     };
   }, []);
 
-  const selectedNode = WORKFLOW_NODES.find((n) => n.id === selectedNodeId) ?? null;
+  const selectedNode = ALL_WORKFLOW_NODES.find((n) => n.id === selectedNodeId) ?? null;
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
@@ -45,8 +46,14 @@ export default function App() {
             <div className="min-w-0 xl:col-span-9">
               <WorkflowCanvas
                 locale={locale}
+                atlasView={atlasView}
+                onChangeAtlasView={(next) => {
+                  setAtlasView(next);
+                  setSelectedNodeId(next === "three-party" ? "T13" : "N09");
+                }}
                 selectedNodeId={selectedNodeId}
                 onSelectNode={(id) => setSelectedNodeId(id)}
+                onOpenRedlines={() => setRedlinesOpen(true)}
               />
             </div>
             <div className="min-w-0 xl:col-span-3">
@@ -64,7 +71,12 @@ export default function App() {
         {activeTab === "console" && <LocalConsoleView locale={locale} health={health} />}
       </main>
 
-      <ModelRedlinesModal locale={locale} open={redlinesOpen} onClose={() => setRedlinesOpen(false)} />
+      <ModelRedlinesModal
+        locale={locale}
+        open={redlinesOpen}
+        defaultView={atlasView}
+        onClose={() => setRedlinesOpen(false)}
+      />
     </div>
   );
 }

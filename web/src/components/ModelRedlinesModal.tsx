@@ -1,15 +1,28 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { ShieldAlert, X } from "lucide-react";
-import { HARD_REDLINES, MODEL_MATRIX, type Locale } from "../data/workflowData";
+import {
+  HARD_REDLINES,
+  MODEL_MATRIX,
+  THREE_PARTY_MODEL_MATRIX,
+  type AtlasViewId,
+  type Locale,
+} from "../data/workflowData";
 import { t } from "../data/i18n";
 
 interface ModelRedlinesModalProps {
   locale: Locale;
   open: boolean;
+  defaultView?: AtlasViewId;
   onClose: () => void;
 }
 
-export function ModelRedlinesModal({ locale, open, onClose }: ModelRedlinesModalProps) {
+export function ModelRedlinesModal({ locale, open, defaultView = "hub", onClose }: ModelRedlinesModalProps) {
+  const [matrixTab, setMatrixTab] = useState<AtlasViewId>(defaultView);
+
+  useEffect(() => {
+    if (open) setMatrixTab(defaultView);
+  }, [open, defaultView]);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -20,6 +33,8 @@ export function ModelRedlinesModal({ locale, open, onClose }: ModelRedlinesModal
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const activeRows = matrixTab === "three-party" ? THREE_PARTY_MODEL_MATRIX : MODEL_MATRIX;
 
   return (
     <div
@@ -46,6 +61,34 @@ export function ModelRedlinesModal({ locale, open, onClose }: ModelRedlinesModal
         </div>
 
         <div className="space-y-6 p-6">
+          {/* Matrix view switcher */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="modal-matrix-hub"
+              onClick={() => setMatrixTab("hub")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                matrixTab === "hub"
+                  ? "bg-indigo-600 text-white shadow-xs"
+                  : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-white"
+              }`}
+            >
+              {t(locale, "modal.tabHub")}
+            </button>
+            <button
+              type="button"
+              data-testid="modal-matrix-three-party"
+              onClick={() => setMatrixTab("three-party")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                matrixTab === "three-party"
+                  ? "bg-indigo-600 text-white shadow-xs"
+                  : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-white"
+              }`}
+            >
+              {t(locale, "modal.tabThreeParty")}
+            </button>
+          </div>
+
           <div className="overflow-x-auto rounded-xl border border-slate-200">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
@@ -59,7 +102,7 @@ export function ModelRedlinesModal({ locale, open, onClose }: ModelRedlinesModal
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {MODEL_MATRIX.map((row) => (
+                {activeRows.map((row) => (
                   <tr key={row.role["en-US"]} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3 font-semibold text-slate-900">{row.role[locale]}</td>
                     <td className="px-4 py-3 text-slate-700">{row.agent}</td>
@@ -67,7 +110,7 @@ export function ModelRedlinesModal({ locale, open, onClose }: ModelRedlinesModal
                     <td className="px-4 py-3">
                       <span
                         className={`rounded px-2 py-0.5 font-mono font-bold ${
-                          row.effort === "xhigh"
+                          row.effort.toLowerCase().includes("xhigh") || row.effort.includes("XH")
                             ? "bg-emerald-600 text-white"
                             : "bg-slate-100 text-slate-700"
                         }`}

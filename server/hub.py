@@ -5,7 +5,9 @@ import json
 import mimetypes
 import platform
 import queue
+import signal
 import sys
+import threading
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -86,10 +88,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return False
         origin = (self.headers.get("Origin") or "").strip()
-        if origin and origin not in self.server.allowed_origins():
+        if not origin or origin not in self.server.allowed_origins():
             self._send_json(
                 403,
-                {"ok": False, "code": "FORBIDDEN_ORIGIN", "error": "Cross-origin POST requests are forbidden."},
+                {"ok": False, "code": "FORBIDDEN_ORIGIN", "error": "Missing or disallowed Origin header on POST request."},
             )
             return False
         return True
@@ -188,9 +190,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 ws = validate_workspace(str(body.get("workspace") or ""), self.server.allowed_roots)
                 inc = body.get("include_globs")
                 exc = body.get("exclude_dirs")
-                if inc is not None and not isinstance(inc, list):
+                if inc is not None and (not isinstance(inc, list) or not all(isinstance(x, str) for x in inc)):
                     raise ValueError("include_globs must be a list of strings.")
-                if exc is not None and not isinstance(exc, list):
+                if exc is not None and (not isinstance(exc, list) or not all(isinstance(x, str) for x in exc)):
                     raise ValueError("exclude_dirs must be a list of strings.")
                 raw_mb = body.get("max_bytes")
                 if raw_mb is not None and isinstance(raw_mb, bool):
@@ -209,6 +211,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         "file_count": res["file_count"],
                         "total_bytes": res["total_bytes"],
                         "truncated": res["truncated"],
+                        "unreadable_files": res["unreadable_files"],
                         "files": res["files"],
                     },
                 )
@@ -286,6 +289,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 try:
                     ev, data = q.get(timeout=15.0)
                 except queue.Empty:
+                    # R8-P1-11: Reconcile authoritative run state on every heartbeat timeout so terminal state is never stuck!
+                    latest = self.server.run_manager.get_run_snapshot(run_id)
+                    if latest is not None and latest.get("status") != "running":
+                        _emit("status", {"run": latest})
+                        _emit("done", {"run": latest})
+                        return
                     try:
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
@@ -398,12 +407,25 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[codex-antigravity-hub] Local companion server listening at {url}", flush=True)
     if args.open:
         webbrowser.open(url)
+    def _request_shutdown(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _request_shutdown)
+            except Exception:
+                pass
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n[codex-antigravity-hub] Shutting down...", flush=True)
     finally:
+        # R8-P1-04: Drain and terminate all active subprocess trees BEFORE closing server!
         srv.shutdown()
+        srv.run_manager.shutdown(timeout_sec=10.0)
         srv.server_close()
     return 0
 

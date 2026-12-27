@@ -36,7 +36,9 @@ Use this skill for multi-module features, full-stack refactors, security/billing
      P1_COUNT: <int>
      GATE_VERDICT: PASS|FAIL
      ```
-   - Route any P0/P1 finding back to its owning track with a reproducing TDD regression test (`RED -> GREEN`), re-run the full suite, and launch a brand-new `xhigh` thread until `P0_COUNT: 0`, `P1_COUNT: 0`, and `GATE_VERDICT: PASS`.
+   - Under R6, count P0/P1 rejection rounds per track. Return findings to the owning author. For rounds 1 and 2, reproduce each defect with a failing test, fix it, rerun the full suite and request a fresh `xhigh` gate review.
+   - If Round 3 fails, trigger mandatory stop-loss and halt retries. The author and reviewer must each submit an independent recommendation to the Owner for binding arbitration.
+   - Proceed only with `P0_COUNT: 0`, `P1_COUNT: 0`, and `GATE_VERDICT: PASS` on three contiguous lines at EOF.
 6. **Stage 6 — Zero-Leak Scan & Controlled Publish**:
    - Run `python scripts/secret_scan.py .` and verify `HITS=0`.
    - Confirm `.gitignore` excludes `.venv/`, `node_modules/`, `dist/`, `.hub-runs/`, `.env`, and internal specs before committing and tagging.

@@ -1,12 +1,21 @@
 import { useRef, useState } from "react";
-import { Minus, Plus, RotateCcw } from "lucide-react";
+import { Layers, Minus, Plus, RotateCcw, ShieldAlert, Workflow } from "lucide-react";
 import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   STAGES,
   SWIMLANES,
+  THREE_PARTY_CANVAS_HEIGHT,
+  THREE_PARTY_CANVAS_WIDTH,
+  THREE_PARTY_EDGES,
+  THREE_PARTY_NODES,
+  THREE_PARTY_STAGE_HEADERS,
+  THREE_PARTY_STAGES,
+  THREE_PARTY_SUBZONES,
+  THREE_PARTY_SWIMLANES,
   WORKFLOW_EDGES,
   WORKFLOW_NODES,
+  type AtlasViewId,
   type EdgeKind,
   type Locale,
   type StageFilter,
@@ -14,11 +23,15 @@ import {
   type WorkflowNode,
 } from "../data/workflowData";
 import { t } from "../data/i18n";
+import { buildEdgeGeometry } from "./workflowGeometry";
 
 interface WorkflowCanvasProps {
   locale: Locale;
+  atlasView: AtlasViewId;
+  onChangeAtlasView: (view: AtlasViewId) => void;
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string) => void;
+  onOpenRedlines: () => void;
 }
 
 const EDGE_COLORS: Record<EdgeKind, string> = {
@@ -28,62 +41,16 @@ const EDGE_COLORS: Record<EdgeKind, string> = {
   reject: "#E11D48",
 };
 
-function anchorPoint(node: WorkflowNode, side: "left" | "right" | "top" | "bottom"): [number, number] {
-  if (side === "left") return [node.x, node.y + node.h / 2];
-  if (side === "right") return [node.x + node.w, node.y + node.h / 2];
-  if (side === "top") return [node.x + node.w / 2, node.y];
-  return [node.x + node.w / 2, node.y + node.h];
-}
-
-function buildEdgePath(edge: WorkflowEdge, byId: Map<string, WorkflowNode>): { d: string; lx: number; ly: number } {
-  const src = byId.get(edge.from);
-  const dst = byId.get(edge.to);
-  if (!src || !dst) return { d: "", lx: 0, ly: 0 };
-
-  const fromSide = edge.fromSide ?? "right";
-  const toSide = edge.toSide ?? "left";
-  const [x1, y1] = anchorPoint(src, fromSide);
-  const [x2, y2] = anchorPoint(dst, toSide);
-
-  if (edge.bendY !== undefined) {
-    const midX = (x1 + x2) / 2;
-    const d = `M ${x1} ${y1} C ${x1 + 36} ${edge.bendY}, ${x2 - 36} ${edge.bendY}, ${x2} ${y2}`;
-    return { d, lx: midX, ly: edge.bendY - 8 };
-  }
-
-  let cx1 = x1;
-  let cy1 = y1;
-  let cx2 = x2;
-  let cy2 = y2;
-  const dx = Math.abs(x2 - x1);
-  const dy = Math.abs(y2 - y1);
-  const pullX = Math.max(36, Math.min(110, dx * 0.45));
-  const pullY = Math.max(30, Math.min(90, dy * 0.45));
-
-  if (fromSide === "right") cx1 += pullX;
-  if (fromSide === "left") cx1 -= pullX;
-  if (fromSide === "bottom") cy1 += pullY;
-  if (fromSide === "top") cy1 -= pullY;
-
-  if (toSide === "right") cx2 += pullX;
-  if (toSide === "left") cx2 -= pullX;
-  if (toSide === "bottom") cy2 += pullY;
-  if (toSide === "top") cy2 -= pullY;
-
-  const d = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
-  // Bezier midpoint at t=0.5
-  const lx = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
-  const ly = 0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2;
-  return { d, lx, ly };
-}
-
 export function WorkflowCanvas({
   locale,
+  atlasView,
+  onChangeAtlasView,
   selectedNodeId,
   onSelectNode,
+  onOpenRedlines,
 }: WorkflowCanvasProps) {
   const [stageFilter, setStageFilter] = useState<StageFilter>("all");
-  const [zoom, setZoom] = useState(0.73);
+  const [zoom, setZoom] = useState(0.68);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{ active: boolean; sx: number; sy: number; ox: number; oy: number }>({
     active: false,
@@ -93,8 +60,16 @@ export function WorkflowCanvas({
     oy: 0,
   });
 
-  const nodeMap = new Map(WORKFLOW_NODES.map((n) => [n.id, n]));
-  const laneMap = new Map(SWIMLANES.map((l) => [l.id, l]));
+  const isThreeParty = atlasView === "three-party";
+  const canvasW = isThreeParty ? THREE_PARTY_CANVAS_WIDTH : CANVAS_WIDTH;
+  const canvasH = isThreeParty ? THREE_PARTY_CANVAS_HEIGHT : CANVAS_HEIGHT;
+  const activeStages = isThreeParty ? THREE_PARTY_STAGES : STAGES;
+  const activeLanes = isThreeParty ? THREE_PARTY_SWIMLANES : SWIMLANES;
+  const activeNodes = isThreeParty ? THREE_PARTY_NODES : WORKFLOW_NODES;
+  const activeEdges = isThreeParty ? THREE_PARTY_EDGES : WORKFLOW_EDGES;
+
+  const nodeMap = new Map(activeNodes.map((n) => [n.id, n]));
+  const laneMap = new Map(activeLanes.map((l) => [l.id, l]));
 
   const isNodeHighlighted = (node: WorkflowNode) => stageFilter === "all" || node.stage === stageFilter;
   const isEdgeHighlighted = (edge: WorkflowEdge) => {
@@ -102,6 +77,13 @@ export function WorkflowCanvas({
     const s = nodeMap.get(edge.from);
     const d = nodeMap.get(edge.to);
     return s?.stage === stageFilter || d?.stage === stageFilter;
+  };
+
+  const handleSwitchView = (next: AtlasViewId) => {
+    if (next === atlasView) return;
+    setStageFilter("all");
+    setPan({ x: 0, y: 0 });
+    onChangeAtlasView(next);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -123,10 +105,56 @@ export function WorkflowCanvas({
 
   return (
     <div className="flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+      {/* Dual-view switcher bar (Hub Coordination vs Three-Party Workflow) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-100/75 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="atlas-view-hub"
+            onClick={() => handleSwitchView("hub")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+              !isThreeParty
+                ? "bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200"
+                : "text-slate-600 hover:bg-white/60 hover:text-slate-900"
+            }`}
+          >
+            <Workflow className="h-3.5 w-3.5" />
+            {t(locale, "atlas.viewHub")}
+          </button>
+          <button
+            type="button"
+            data-testid="atlas-view-three-party"
+            onClick={() => handleSwitchView("three-party")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+              isThreeParty
+                ? "bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200"
+                : "text-slate-600 hover:bg-white/60 hover:text-slate-900"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            {t(locale, "atlas.viewThreeParty")}
+          </button>
+        </div>
+
+        <button
+          type="button"
+          data-testid="canvas-matrix-btn"
+          onClick={onOpenRedlines}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+            isThreeParty
+              ? "border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+              : "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
+          }`}
+        >
+          <ShieldAlert className="h-3.5 w-3.5" />
+          {t(locale, isThreeParty ? "atlas.fullModelBtn" : "atlas.redlinesBtn")}
+        </button>
+      </div>
+
       {/* Stage filter & zoom control toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          {STAGES.map((st) => {
+          {activeStages.map((st) => {
             const active = stageFilter === st.id;
             return (
               <button
@@ -151,7 +179,7 @@ export function WorkflowCanvas({
             <button
               type="button"
               aria-label={t(locale, "btn.zoomOut")}
-              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(2))))}
+              onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.1).toFixed(2))))}
               className="rounded-md p-1 text-slate-600 hover:bg-slate-100"
             >
               <Minus className="h-3.5 w-3.5" />
@@ -170,7 +198,7 @@ export function WorkflowCanvas({
             <button
               type="button"
               onClick={() => {
-                setZoom(0.73);
+                setZoom(0.68);
                 setPan({ x: 0, y: 0 });
                 setStageFilter("all");
               }}
@@ -194,21 +222,33 @@ export function WorkflowCanvas({
           if (e.ctrlKey || e.metaKey) {
             e.preventDefault();
             const delta = e.deltaY < 0 ? 0.06 : -0.06;
-            setZoom((z) => Math.max(0.6, Math.min(1.35, Number((z + delta).toFixed(2)))));
+            setZoom((z) => Math.max(0.55, Math.min(1.35, Number((z + delta).toFixed(2)))));
           }
         }}
       >
         <div
           style={{
-            width: CANVAS_WIDTH,
-            height: CANVAS_HEIGHT,
+            width: canvasW,
+            height: canvasH,
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             transformOrigin: "top left",
           }}
           className="relative transition-transform duration-75"
         >
+          {/* Three-Party Stage Column Header Pills */}
+          {isThreeParty &&
+            THREE_PARTY_STAGE_HEADERS.map((sh) => (
+              <div
+                key={sh.stage}
+                style={{ left: sh.x, top: 12, width: sh.w }}
+                className="pointer-events-none absolute flex h-7 items-center justify-center rounded-full border border-slate-200 bg-white/95 px-3 text-[11px] font-bold text-slate-600 shadow-2xs"
+              >
+                {sh.label[locale]}
+              </div>
+            ))}
+
           {/* 4 Swimlane Bands */}
-          {SWIMLANES.map((lane) => (
+          {activeLanes.map((lane) => (
             <div
               key={lane.id}
               style={{
@@ -238,17 +278,46 @@ export function WorkflowCanvas({
             </div>
           ))}
 
+          {/* Three-Party Sub-Zones (Workstation Local vs Secondary Host SSH) + Unified Subagent Cap Note */}
+          {isThreeParty && (
+            <>
+              {THREE_PARTY_SUBZONES.map((sz) => (
+                <div
+                  key={sz.id}
+                  style={{
+                    left: sz.x,
+                    top: sz.y,
+                    width: sz.w,
+                    height: sz.h,
+                    borderColor: sz.borderColor,
+                  }}
+                  className="pointer-events-none absolute rounded-xl border border-dashed bg-amber-50/25 px-3 pt-2"
+                >
+                  <span style={{ color: sz.titleColor }} className="text-[11px] font-bold">
+                    {sz.title[locale]}
+                  </span>
+                </div>
+              ))}
+              <div
+                style={{ left: 196, top: 752, width: 1420 }}
+                className="pointer-events-none absolute rounded-lg border border-amber-200/80 bg-amber-50/85 px-3.5 py-2 text-[11px] font-medium text-amber-950"
+              >
+                {t(locale, "atlas.subagentNote")}
+              </div>
+            </>
+          )}
+
           {/* Directional SVG Edge Layer */}
           <svg
-            width={CANVAS_WIDTH}
-            height={CANVAS_HEIGHT}
+            width={canvasW}
+            height={canvasH}
             className="pointer-events-none absolute inset-0"
           >
             <defs>
               {(["main", "pass", "feedback", "reject"] as EdgeKind[]).map((k) => (
                 <marker
                   key={k}
-                  id={`arrow-${k}`}
+                  id={`arrow-${atlasView}-${k}`}
                   viewBox="0 0 10 10"
                   refX="8.5"
                   refY="5"
@@ -261,8 +330,8 @@ export function WorkflowCanvas({
               ))}
             </defs>
 
-            {WORKFLOW_EDGES.map((edge) => {
-              const { d, lx, ly } = buildEdgePath(edge, nodeMap);
+            {activeEdges.map((edge) => {
+              const { d, lx, ly, pillW, pillH } = buildEdgeGeometry(edge, nodeMap, locale);
               const active = isEdgeHighlighted(edge);
               const color = EDGE_COLORS[edge.kind];
               const dashed = edge.kind === "reject" || edge.kind === "feedback";
@@ -274,39 +343,42 @@ export function WorkflowCanvas({
                     stroke={color}
                     strokeWidth={active ? 2.2 : 1.5}
                     strokeDasharray={dashed ? "6 4" : undefined}
-                    markerEnd={`url(#arrow-${edge.kind})`}
+                    markerEnd={`url(#arrow-${atlasView}-${edge.kind})`}
                   />
-                  {edge.label && (
-                    <g transform={`translate(${lx}, ${ly})`}>
-                      <rect
-                        x={-41}
-                        y={-10}
-                        width={82}
-                        height={20}
-                        rx={10}
-                        fill="#FFFFFF"
-                        stroke={color}
-                        strokeOpacity={0.35}
-                      />
-                      <text
-                        x={0}
-                        y={3.5}
-                        textAnchor="middle"
-                        fontSize={10}
-                        fontWeight={600}
-                        fill={color}
-                      >
-                        {edge.label[locale]}
-                      </text>
-                    </g>
-                  )}
+                  {edge.label && (() => {
+                    const labelStr = edge.label[locale];
+                    return (
+                      <g transform={`translate(${lx}, ${ly})`}>
+                        <rect
+                          x={-pillW / 2}
+                          y={-pillH / 2}
+                          width={pillW}
+                          height={pillH}
+                          rx={10}
+                          fill="#FFFFFF"
+                          stroke={color}
+                          strokeOpacity={0.35}
+                        />
+                        <text
+                          x={0}
+                          y={3.5}
+                          textAnchor="middle"
+                          fontSize={10}
+                          fontWeight={600}
+                          fill={color}
+                        >
+                          {labelStr}
+                        </text>
+                      </g>
+                    );
+                  })()}
                 </g>
               );
             })}
           </svg>
 
-          {/* 14 Clickable Node Cards */}
-          {WORKFLOW_NODES.map((node) => {
+          {/* Clickable Node Cards */}
+          {activeNodes.map((node) => {
             const lane = laneMap.get(node.lane)!;
             const active = isNodeHighlighted(node);
             const selected = selectedNodeId === node.id;
@@ -323,12 +395,14 @@ export function WorkflowCanvas({
                   top: node.y,
                   width: node.w,
                   height: node.h,
-                  borderColor: selected ? lane.accent : isGate ? "#059669" : lane.borderTint,
+                  borderColor: selected ? lane.accent : isGate ? "#059669" : isDecision ? "#E11D48" : lane.borderTint,
                   opacity: active ? 1 : 0.28,
                 }}
                 className={`group absolute flex flex-col justify-between rounded-xl border-2 bg-white px-3 py-2 text-left shadow-xs transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md ${
-                  selected ? "ring-4 ring-indigo-100" : ""
-                } ${isDecision ? "bg-amber-50/40" : ""} ${isGate ? "bg-emerald-50/50" : ""}`}
+                  node.dashed ? "border-dashed" : ""
+                } ${selected ? "ring-4 ring-indigo-100" : ""} ${
+                  isDecision ? "bg-rose-50/40" : ""
+                } ${isGate ? "bg-emerald-50/50" : ""}`}
               >
                 <div className="flex items-start justify-between gap-1">
                   <span className="line-clamp-1 text-xs font-bold text-slate-900 group-hover:text-indigo-700">
@@ -345,13 +419,16 @@ export function WorkflowCanvas({
                 <p className="line-clamp-1 text-[11px] text-slate-500">{node.subtitle[locale]}</p>
 
                 <div className="flex items-center justify-between gap-1 pt-0.5">
-                  <span className="truncate rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700">
+                  <span
+                    style={{ backgroundColor: lane.bgTint, color: lane.accent }}
+                    className="truncate rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold"
+                  >
                     {node.model}
                   </span>
                   {node.effort !== "—" && (
                     <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                        node.effort === "xhigh"
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                        node.effort.toLowerCase().includes("xhigh") || node.effort.includes("XH")
                           ? "bg-emerald-600 text-white"
                           : "bg-indigo-50 text-indigo-700"
                       }`}
@@ -367,23 +444,30 @@ export function WorkflowCanvas({
       </div>
 
       {/* Bottom Legend Bar */}
-      <div className="flex flex-wrap items-center gap-4 border-t border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-0.5 w-5 rounded bg-indigo-600" />
-          {t(locale, "atlas.legend.main")}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-0.5 w-5 rounded bg-emerald-600" />
-          {t(locale, "atlas.legend.pass")}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-0.5 w-5 border-t-2 border-dashed border-amber-600" />
-          {t(locale, "atlas.legend.feedback")}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-0.5 w-5 border-t-2 border-dashed border-rose-600" />
-          {t(locale, "atlas.legend.reject")}
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600">
+        <div className="flex flex-wrap items-center gap-4">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-0.5 w-5 rounded bg-indigo-600" />
+            {t(locale, "atlas.legend.main")}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-0.5 w-5 rounded bg-emerald-600" />
+            {t(locale, "atlas.legend.pass")}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-0.5 w-5 border-t-2 border-dashed border-amber-600" />
+            {t(locale, "atlas.legend.feedback")}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-0.5 w-5 border-t-2 border-dashed border-rose-600" />
+            {t(locale, "atlas.legend.reject")}
+          </span>
+        </div>
+        {isThreeParty && (
+          <span className="font-mono text-[11px] font-medium text-slate-500">
+            {t(locale, "atlas.legend.effortNote")}
+          </span>
+        )}
       </div>
     </div>
   );

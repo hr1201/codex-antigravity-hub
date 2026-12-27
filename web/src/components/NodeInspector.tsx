@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AlertTriangle, Check, Copy, Cpu, Lightbulb, Lock, MousePointerClick, X } from "lucide-react";
-import { SWIMLANES, type Locale, type WorkflowNode } from "../data/workflowData";
+import { ALL_SWIMLANES, type Locale, type WorkflowNode } from "../data/workflowData";
 import { t } from "../data/i18n";
 
 interface NodeInspectorProps {
@@ -26,7 +26,7 @@ export function NodeInspector({ locale, node, onClose }: NodeInspectorProps) {
     );
   }
 
-  const lane = SWIMLANES.find((l) => l.id === node.lane)!;
+  const lane = ALL_SWIMLANES.find((l) => l.id === node.lane)!;
 
   const handleCopy = async () => {
     try {

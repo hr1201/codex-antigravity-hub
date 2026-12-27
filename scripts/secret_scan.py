@@ -20,10 +20,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     res = scan_workspace(Path(args.workspace), custom_patterns=args.pattern)
-    print(f"SCANNED={res['scanned_files']} HITS={res['hit_count']}")
+    print(f"SCANNED={res['scanned_files']} HITS={res['hit_count']} COMPLETE={res['complete']} UNREADABLE={res['unreadable_count']}")
     for hit in res["hits"]:
         print(f"LEAK [{hit['rule']}]: {hit['file']}:{hit['line']}")
-    return 1 if res["hit_count"] > 0 else 0
+    if not res["complete"]:
+        for bad in res["unreadable_paths"]:
+            print(f"UNREADABLE: {bad}", file=sys.stderr)
+        print("ERROR: Secret scan was incomplete; fix permissions/errors and re-run.", file=sys.stderr)
+    if res["hit_count"] > 0:
+        return 1
+    if not res["complete"]:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import {
   generateHubKickoff,
   generatePowerShellScript,
   generateSkillMarkdown,
+  prepareDownloadContent,
   type GeneratorConfig,
 } from "../utils/scriptGenerator";
 
@@ -48,7 +49,8 @@ export function PromptStudio({ locale }: { locale: Locale }) {
   };
 
   const handleDownload = () => {
-    const blob = new Blob([output], { type: "text/plain;charset=utf-8" });
+    const content = prepareDownloadContent(output, downloadFilename);
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
