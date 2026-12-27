@@ -4664,6 +4664,153 @@ def test_r15_p1_05_unused_invalid_jpeg_huffman_symbols_and_utf16_oversized_carry
     monkeypatch.undo()
 
 
+def test_linux_proc_preexisting_unreadable_environ_and_subreaper_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict TDD regression for Linux CI:
+    1) Pre-spawn same-UID system processes (e.g. Ubuntu systemd (sd-pam) / ssh-agent) with unreadable /proc/<pid>/environ
+       MUST NOT cause false containment failure, while post-spawn unreadable environ STILL fails closed unless Linux
+       PR_SET_CHILD_SUBREAPER has already verified ECHILD + exact CLEANUP_OK confirmation.
+    2) Linux subreaper startup uses --ready-fd handshake so immediate cancel_run() waits for SIGTERM handler installation
+       instead of killing _posix_subreaper.py before startup completes.
+    """
+    import os
+    import server.runner as runner_mod
+    import server._posix_subreaper as sub_mod
+
+    class _ExitedProc:
+        pid = 9001
+        def poll(self):
+            return 0
+        def terminate(self):
+            pass
+        def kill(self):
+            pass
+        def wait(self, timeout=None):
+            return 0
+
+    def _stat_line(pid: int, comm: str, ppid: int, pgid: int, starttime: int) -> str:
+        # 20 fields after ')': state(0), ppid(1), pgrp(2), ..., starttime(19)
+        return f"{pid} ({comm}) S {ppid} {pgid} {pgid} 0 -1 4194624 0 0 0 0 0 0 0 0 20 0 1 0 {starttime}\n"
+
+    fake_proc = tmp_path / "fake_ubuntu_proc"
+    my_pid = os.getpid()
+    (fake_proc / str(my_pid)).mkdir(parents=True)
+    (fake_proc / str(my_pid) / "stat").write_text(_stat_line(my_pid, "pytest", 1, my_pid, 4000), encoding="utf-8")
+
+    # Pre-spawn Ubuntu system process (e.g. (sd-pam) started at tick 120, strictly before spawn_boot_ticks=5000)
+    (fake_proc / "102").mkdir(parents=True)
+    (fake_proc / "102" / "stat").write_text(_stat_line(102, "sd-pam", 100, 100, 120), encoding="utf-8")
+    (fake_proc / "102" / "environ").write_bytes(b"")
+
+    orig_read_bytes = Path.read_bytes
+    denied_pids = {"102", "9888"}
+
+    def _deny_selected_environ(self_p: Path) -> bytes:
+        if self_p.name == "environ" and self_p.parent.name in denied_pids:
+            raise PermissionError("simulated PR_SET_DUMPABLE=0 EACCES")
+        return orig_read_bytes(self_p)
+
+    monkeypatch.setattr(runner_mod.os, "name", "posix")
+    _isolate_synthetic_posix(monkeypatch, stub_survivors=False)
+    monkeypatch.setattr(Path, "read_bytes", _deny_selected_environ)
+
+    # (1a) Pre-spawn (sd-pam) unreadable environ MUST NOT false-fail _find_posix_survivors()!
+    tree_plain = runner_mod._ProcessTreeHandle(_ExitedProc(), run_marker="mark_ub_1", spawn_boot_ticks=5000)
+    assert tree_plain._find_posix_survivors(proc_root=fake_proc) == set()
+
+    # (1b) Post-spawn unreadable environ (starttime=6000 >= 5000) MUST STILL fail closed (None) without subreaper CLEANUP_OK!
+    (fake_proc / "9888").mkdir(parents=True)
+    (fake_proc / "9888" / "stat").write_text(_stat_line(9888, "new-proc", 1, 9888, 6000), encoding="utf-8")
+    (fake_proc / "9888" / "environ").write_bytes(b"")
+    assert tree_plain._find_posix_survivors(proc_root=fake_proc) is None
+
+    # (1c) When Linux PR_SET_CHILD_SUBREAPER has ALREADY exited 0 + written exact CLEANUP_OK:{marker}\n,
+    #      an unrelated post-spawn unreadable environ MUST NOT false-fail is_tree_dead()!
+    conf_ok = tmp_path / "subreaper_ok.flag"
+    conf_ok.write_bytes(b"CLEANUP_OK:mark_ub_2\n")
+    tree_sub = runner_mod._ProcessTreeHandle(
+        _ExitedProc(),
+        run_marker="mark_ub_2",
+        uses_containment_wrapper=True,
+        containment_confirm_file=conf_ok,
+        spawn_boot_ticks=5000,
+    )
+    orig_find = runner_mod._ProcessTreeHandle._find_posix_survivors
+    monkeypatch.setattr(tree_sub, "_find_posix_survivors", lambda: orig_find(tree_sub, proc_root=fake_proc))
+    assert tree_sub.is_tree_dead() is True
+
+    # Defense in depth: even with CLEANUP_OK, a readable process carrying our run marker MUST STILL fail is_tree_dead()!
+    (fake_proc / "9777").mkdir(parents=True)
+    (fake_proc / "9777" / "stat").write_text(_stat_line(9777, "leaked", 1, 9777, 6100), encoding="utf-8")
+    (fake_proc / "9777" / "environ").write_bytes(b"CODEX_HUB_RUN_MARKER=mark_ub_2\x00")
+    assert tree_sub.is_tree_dead() is False
+    monkeypatch.undo()
+
+    # (2) Linux subreaper argv includes --ready-fd, and terminate_tree() waits for readiness before SIGTERM!
+    cmd_ready, uses_w = runner_mod._build_posix_containment_argv(
+        ["/usr/bin/codex", "exec"],
+        posix_marker="mark_ready",
+        confirm_file=tmp_path / "c.flag",
+        ready_fd=11,
+        platform_name="linux",
+    )
+    assert uses_w is True
+    assert "--ready-fd" in cmd_ready and cmd_ready[cmd_ready.index("--ready-fd") + 1] == "11"
+
+    ready_r, ready_w = os.pipe()
+    events_order: list[str] = []
+    conf_cancel = tmp_path / "cancel_ok.flag"
+
+    class _DelayedHandlerSubreaperProc:
+        pid = 77889
+        def __init__(self) -> None:
+            self._rc: int | None = None
+        def poll(self):
+            return self._rc
+        def terminate(self):
+            events_order.append("terminate_called")
+            conf_cancel.write_bytes(b"CLEANUP_OK:mark_ready\n")
+            self._rc = 143
+        def kill(self):
+            self._rc = -9
+        def wait(self, timeout=None):
+            return self._rc if self._rc is not None else 0
+
+    def _signal_ready_soon() -> None:
+        time.sleep(0.08)
+        events_order.append("ready_written")
+        os.write(ready_w, b"R")
+        os.close(ready_w)
+
+    monkeypatch.setattr(runner_mod.os, "name", "posix")
+    _isolate_synthetic_posix(monkeypatch)
+    t_ready = threading.Thread(target=_signal_ready_soon, daemon=True)
+    t_ready.start()
+    tree_ready = None
+    try:
+        tree_ready = runner_mod._ProcessTreeHandle(
+            _DelayedHandlerSubreaperProc(),
+            run_marker="mark_ready",
+            uses_containment_wrapper=True,
+            containment_confirm_file=conf_cancel,
+            ready_r=ready_r,
+        )
+        assert tree_ready.terminate_tree() is True
+        assert events_order == ["ready_written", "terminate_called"]
+    finally:
+        t_ready.join(timeout=2.0)
+        if tree_ready is not None:
+            tree_ready.close()
+        else:
+            os.close(ready_r)
+        monkeypatch.undo()
+
+    sub_src = (ROOT / "server" / "_posix_subreaper.py").read_text(encoding="utf-8")
+    assert "--ready-fd" in sub_src and callable(getattr(sub_mod, "_signal_ready_fd", None))
+
+
+
 
 
 

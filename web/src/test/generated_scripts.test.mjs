@@ -45,9 +45,32 @@ describe("three-party gate examples", () => {
       const envPath = process.platform === "win32" && fs.existsSync(gitDirWin) && !basePath.toLowerCase().includes(gitDirWin.toLowerCase())
         ? `${gitDirWin}${path.delimiter}${basePath}`
         : basePath;
-      const gitBin = process.platform === "win32" && fs.existsSync(path.join(gitDirWin, "git.exe"))
+      let resolvedPython = python;
+      if (!path.isAbsolute(resolvedPython)) {
+        const pyProbe = spawnSync(resolvedPython, ["-c", "import sys; print(sys.executable)"], {
+          encoding: "utf8",
+          timeout: 10_000,
+          env: { ...process.env, PATH: envPath },
+        });
+        if (pyProbe.status === 0 && pyProbe.stdout.trim()) {
+          resolvedPython = pyProbe.stdout.trim();
+        }
+      }
+      let gitBin = process.platform === "win32" && fs.existsSync(path.join(gitDirWin, "git.exe"))
         ? path.join(gitDirWin, "git.exe")
         : "git";
+      if (!path.isAbsolute(gitBin)) {
+        const gitProbe = spawnSync(resolvedPython, ["-c", "import shutil; print(shutil.which('git') or '')"], {
+          encoding: "utf8",
+          timeout: 10_000,
+          env: { ...process.env, PATH: envPath },
+        });
+        if (gitProbe.status === 0 && gitProbe.stdout.trim()) {
+          gitBin = gitProbe.stdout.trim();
+        }
+      }
+      // Prevent git_shim.py from recursively invoking itself on Linux/macOS when gitFailShimDir is prepended to PATH!
+      expect(path.isAbsolute(gitBin), `Expected absolute git executable path, got '${gitBin}'`).toBe(true);
       const gitRun = (gitArgs, workDir = cwd) => {
         const res = spawnSync(gitBin, gitArgs, {
           cwd: workDir,
@@ -121,11 +144,11 @@ describe("three-party gate examples", () => {
       let mockCodexBin;
       if (isPosix) {
         mockCodexBin = path.join(auxDir, "mock_codex.sh");
-        fs.writeFileSync(mockCodexBin, `#!/usr/bin/env bash\nexec "$PYTHON" "${mockCodexPy.replace(/\\/g, "/")}" "$@"\n`, "utf8");
+        fs.writeFileSync(mockCodexBin, `#!/usr/bin/env bash\nexec "${resolvedPython.replace(/\\/g, "/")}" "${mockCodexPy.replace(/\\/g, "/")}" "$@"\n`, "utf8");
         fs.chmodSync(mockCodexBin, 0o755);
       } else {
         mockCodexBin = path.join(auxDir, "mock_codex.cmd");
-        fs.writeFileSync(mockCodexBin, `@echo off\r\n"${python}" "${mockCodexPy}" %*\r\n`, "utf8");
+        fs.writeFileSync(mockCodexBin, `@echo off\r\n"${resolvedPython}" "${mockCodexPy}" %*\r\n`, "utf8");
       }
 
       const ghCallsFile = path.join(auxDir, "gh_calls.txt");
@@ -143,7 +166,7 @@ describe("three-party gate examples", () => {
           env: {
             ...process.env,
             PATH: envPath,
-            PYTHON: python,
+            PYTHON: resolvedPython,
             CODEX_BIN: mockCodexBin,
             MOCK_VERDICT: verdictMode,
             ...extraEnv,
@@ -198,10 +221,10 @@ describe("three-party gate examples", () => {
       ].join("\n"), "utf8");
       if (isPosix) {
         const gShim = path.join(gitFailShimDir, "git");
-        fs.writeFileSync(gShim, `#!/usr/bin/env bash\nexec "${python.replace(/\\/g, "/")}" "${gitShimPy.replace(/\\/g, "/")}" "$@"\n`, "utf8");
+        fs.writeFileSync(gShim, `#!/usr/bin/env bash\nexec "${resolvedPython.replace(/\\/g, "/")}" "${gitShimPy.replace(/\\/g, "/")}" "$@"\n`, "utf8");
         fs.chmodSync(gShim, 0o755);
       } else {
-        fs.writeFileSync(path.join(gitFailShimDir, "git.cmd"), `@echo off\r\n"${python}" "${gitShimPy}" %*\r\n`, "utf8");
+        fs.writeFileSync(path.join(gitFailShimDir, "git.cmd"), `@echo off\r\n"${resolvedPython}" "${gitShimPy}" %*\r\n`, "utf8");
       }
       const shimPathEnv = `${gitFailShimDir}${path.delimiter}${envPath}`;
       for (const failAt of ["1", "2"]) {

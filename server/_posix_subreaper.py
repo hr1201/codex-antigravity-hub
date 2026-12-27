@@ -140,10 +140,25 @@ def _write_cleanup_confirmation(confirm_file: str, marker: str) -> bool:
         return False
 
 
+def _signal_ready_fd(ready_fd: int | None) -> None:
+    """Signal parent RunManager that PR_SET_CHILD_SUBREAPER & SIGTERM handlers are installed."""
+    if ready_fd is None:
+        return
+    try:
+        os.write(ready_fd, b"R")
+    except OSError:
+        pass
+    try:
+        os.close(ready_fd)
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     marker = ""
     confirm_file = ""
+    ready_fd: int | None = None
     if "--" not in args:
         sys.stderr.write("ERROR: _posix_subreaper requires -- <command...>\n")
         return 125
@@ -156,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
             i += 2
         elif opts[i] == "--confirm-file" and i + 1 < len(opts):
             confirm_file = opts[i + 1]
+            i += 2
+        elif opts[i] == "--ready-fd" and i + 1 < len(opts):
+            try:
+                ready_fd = int(opts[i + 1])
+            except ValueError:
+                return 125
             i += 2
         else:
             i += 1
@@ -178,6 +199,13 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    _signal_ready_fd(ready_fd)
+
+    if cancelled["flag"]:
+        if not _write_cleanup_confirmation(confirm_file, marker):
+            sys.stderr.write("ERROR: Failed to write cleanup confirmation file.\n")
+            return 125
+        return 143
 
     proc = subprocess.Popen(target, start_new_session=True)
     child_pgid = proc.pid

@@ -92,16 +92,34 @@ def _host_supports_write_containment() -> bool:
     return os.name == "nt" or sys.platform.lower().startswith("linux")
 
 
+def _current_linux_boot_ticks() -> int | None:
+    """Return conservative Linux kernel boot ticks (CLOCK_BOOTTIME * SC_CLK_TCK minus 1s safety margin)."""
+    if not sys.platform.lower().startswith("linux"):
+        return None
+    try:
+        clk_tck = int(os.sysconf("SC_CLK_TCK"))
+        if clk_tck <= 0:
+            return None
+        if hasattr(time, "CLOCK_BOOTTIME"):
+            uptime_sec = float(time.clock_gettime(time.CLOCK_BOOTTIME))
+        else:
+            uptime_sec = float(Path("/proc/uptime").read_text(encoding="ascii").split()[0])
+        return max(0, int(uptime_sec * clk_tck) - clk_tck)
+    except Exception:
+        return None
+
+
 def _build_posix_containment_argv(
     argv: list[str],
     *,
     posix_marker: str,
     confirm_file: Path | None = None,
+    ready_fd: int | None = None,
     platform_name: str | None = None,
     has_kqueue_proc: bool | None = None,
 ) -> tuple[list[str], bool]:
     """R8-P0-01, R8-P1-03, R9-P0-01, R9-P1-01 & R10-P1-02: Build isolated `-I` absolute-path containment wrapper argv
-    for Linux PR_SET_CHILD_SUBREAPER with positive cleanup confirmation file!
+    for Linux PR_SET_CHILD_SUBREAPER with positive cleanup confirmation file and ready handshake FD!
     """
     _ = has_kqueue_proc  # Retained for signature compatibility; macOS XNU returns ENOTSUP on NOTE_TRACK.
     plat = (platform_name if platform_name is not None else sys.platform).lower()
@@ -110,6 +128,8 @@ def _build_posix_containment_argv(
         cmd = [sys.executable, "-I", script, "--marker", posix_marker]
         if confirm_file is not None:
             cmd += ["--confirm-file", str(confirm_file)]
+        if ready_fd is not None:
+            cmd += ["--ready-fd", str(ready_fd)]
         cmd += ["--", *argv]
         return cmd, True
     return list(argv), False
@@ -1872,6 +1892,8 @@ class _ProcessTreeHandle:
         sentinel_r: int | None = None,
         uses_containment_wrapper: bool = False,
         containment_confirm_file: Path | None = None,
+        ready_r: int | None = None,
+        spawn_boot_ticks: int | None = None,
     ) -> None:
         self.proc = proc
         self.pid: int | None = getattr(proc, "pid", None)
@@ -1884,6 +1906,14 @@ class _ProcessTreeHandle:
         self._sentinel_eof: bool = False
         self._uses_containment_wrapper: bool = uses_containment_wrapper
         self._containment_confirm_file: Path | None = containment_confirm_file
+        self._ready_r: int | None = ready_r
+        self._ready_seen: bool = False
+        self._subreaper_cleanup_verified: bool = False
+        self._spawn_boot_ticks: int | None = (
+            spawn_boot_ticks
+            if spawn_boot_ticks is not None
+            else (_current_linux_boot_ticks() if os.name != "nt" else None)
+        )
         self._containment_failed = False
 
         if os.name == "nt":
@@ -2000,6 +2030,12 @@ class _ProcessTreeHandle:
                         if same_uid:
                             return None
                         continue
+                    proc_start_ticks: int | None = None
+                    if len(fields) > 19:
+                        try:
+                            proc_start_ticks = int(fields[19])
+                        except ValueError:
+                            proc_start_ticks = None
                     children_by_ppid.setdefault(ppid, []).append(pid)
                     if self._pgid is not None and pgid == self._pgid:
                         survivors.add(pid)
@@ -2009,6 +2045,18 @@ class _ProcessTreeHandle:
                             env_bytes = (entry / "environ").read_bytes()
                         except (FileNotFoundError, ProcessLookupError):
                             continue
+                        except PermissionError:
+                            # On Linux (e.g. Ubuntu systemd (sd-pam) / ssh-agent with PR_SET_DUMPABLE=0),
+                            # unrelated same-UID processes can legitimately deny /proc/<pid>/environ reads.
+                            # Skip ONLY when kernel /proc/<pid>/stat proves the process started strictly before
+                            # this run was spawned, OR Linux PR_SET_CHILD_SUBREAPER already verified ECHILD + CLEANUP_OK.
+                            if (
+                                proc_start_ticks is not None
+                                and self._spawn_boot_ticks is not None
+                                and proc_start_ticks < self._spawn_boot_ticks
+                            ) or self._subreaper_cleanup_verified:
+                                continue
+                            return None
                         except OSError:
                             return None
                         if marker_needle in env_bytes:
@@ -2124,6 +2172,7 @@ class _ProcessTreeHandle:
                     ):
                         self._containment_failed = True
                         return False
+                    self._subreaper_cleanup_verified = True
                 except Exception:
                     self._containment_failed = True
                     return False
@@ -2154,6 +2203,40 @@ class _ProcessTreeHandle:
             return False
         return True
 
+    def _wait_ready_before_terminate(self, timeout_sec: float = 1.5) -> None:
+        """Wait briefly for Linux _posix_subreaper.py to enable PR_SET_CHILD_SUBREAPER & install SIGTERM handler."""
+        if self._ready_r is None or self._ready_seen:
+            return
+        fd = self._ready_r
+        try:
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                if poller.poll(int(timeout_sec * 1000)):
+                    os.read(fd, 1)
+                    self._ready_seen = True
+            elif sys.platform != "win32":
+                ready, _, _ = select.select([fd], [], [], timeout_sec)
+                if ready:
+                    os.read(fd, 1)
+                    self._ready_seen = True
+            else:
+                done = threading.Event()
+
+                def _win_read() -> None:
+                    try:
+                        os.read(fd, 1)
+                        self._ready_seen = True
+                    except OSError:
+                        pass
+                    finally:
+                        done.set()
+
+                threading.Thread(target=_win_read, daemon=True).start()
+                done.wait(timeout=timeout_sec)
+        except (OSError, ValueError):
+            pass
+
     def terminate_tree(self) -> bool:
         """Terminate immediate subprocess AND every descendant (incl. POSIX setsid escapees); return True ONLY when confirmed dead."""
         if self.is_tree_dead():
@@ -2181,6 +2264,7 @@ class _ProcessTreeHandle:
             # FIRST and allow `_POSIX_SUBREAPER_WAIT_SEC` (> wrapper's 3.0s cleanup timeout) so it cleanly reaps all
             # reparented/tracked descendants without premature wrapper SIGKILL!
             if self._uses_containment_wrapper and self.proc.poll() is None:
+                self._wait_ready_before_terminate()
                 try:
                     self.proc.terminate()
                     self.proc.wait(timeout=_POSIX_SUBREAPER_WAIT_SEC)
@@ -2262,6 +2346,12 @@ class _ProcessTreeHandle:
                 except Exception:
                     pass
                 self._sentinel_r = None
+            if self._ready_r is not None:
+                try:
+                    os.close(self._ready_r)
+                except Exception:
+                    pass
+                self._ready_r = None
             return
         with self._lock:
             hjob = self._job_handle
@@ -2993,27 +3083,36 @@ class RunManager:
                 posix_marker: str | None = None
                 sent_r: int | None = None
                 sent_w: int | None = None
+                ready_r: int | None = None
+                ready_w: int | None = None
                 confirm_flag: Path | None = None
+                spawn_boot_ticks: int | None = None
                 launch_argv = list(argv)
                 uses_containment_wrapper = False
                 if os.name != "nt":
+                    spawn_boot_ticks = _current_linux_boot_ticks()
                     posix_marker = f"{run_id}_{uuid.uuid4().hex[:8]}"
                     sent_r, sent_w = os.pipe()
+                    pass_fd_list = [sent_w]
                     popen_kwargs["start_new_session"] = True
-                    popen_kwargs["pass_fds"] = (sent_w,)
                     popen_kwargs["env"] = {
                         **os.environ,
                         "CODEX_HUB_RUN_MARKER": posix_marker,
                     }
                     # R8-P0-01, R8-P1-03 & R10-P1-02: Launch trusted POSIX containment wrapper via isolated `-I` + absolute path
-                    # with positive cleanup confirmation flag!
+                    # with positive cleanup confirmation flag and startup ready handshake FD!
                     if subprocess.Popen is _REAL_POPEN:
                         confirm_flag = self.runs_dir / run_id / "subreaper_ok.flag"
+                        if sys.platform.lower().startswith("linux"):
+                            ready_r, ready_w = os.pipe()
+                            pass_fd_list.append(ready_w)
                         launch_argv, uses_containment_wrapper = _build_posix_containment_argv(
                             argv,
                             posix_marker=posix_marker,
                             confirm_file=confirm_flag,
+                            ready_fd=ready_w,
                         )
+                    popen_kwargs["pass_fds"] = tuple(pass_fd_list)
                 try:
                     proc = subprocess.Popen(launch_argv, **popen_kwargs)
                 except Exception:
@@ -3021,6 +3120,10 @@ class RunManager:
                         os.close(sent_r)
                     if sent_w is not None:
                         os.close(sent_w)
+                    if ready_r is not None:
+                        os.close(ready_r)
+                    if ready_w is not None:
+                        os.close(ready_w)
                     if win_job:
                         try:
                             _kernel32.CloseHandle(win_job)
@@ -3029,6 +3132,8 @@ class RunManager:
                     raise
                 if sent_w is not None:
                     os.close(sent_w)
+                if ready_w is not None:
+                    os.close(ready_w)
                 tree = _ProcessTreeHandle(
                     proc,
                     job_handle=win_job,
@@ -3037,6 +3142,8 @@ class RunManager:
                     sentinel_r=sent_r,
                     uses_containment_wrapper=uses_containment_wrapper,
                     containment_confirm_file=confirm_flag if uses_containment_wrapper else None,
+                    ready_r=ready_r if uses_containment_wrapper else None,
+                    spawn_boot_ticks=spawn_boot_ticks,
                 )
 
             self._save_runtime(
